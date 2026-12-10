@@ -1,8 +1,12 @@
 import os
+import logging
+from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel, create_engine, Session, text
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger("runway.database")
 
 RAW_DATABASE_URL = os.getenv("DATABASE_URL")
 if not RAW_DATABASE_URL:
@@ -24,15 +28,28 @@ DATABASE_URL = normalize_database_url(RAW_DATABASE_URL)
 connect_args = {}
 if "sqlite" in DATABASE_URL:
     connect_args["check_same_thread"] = False
-elif "sslmode" not in DATABASE_URL and "localhost" not in DATABASE_URL and "127.0.0.1" not in DATABASE_URL:
-    connect_args["sslmode"] = "require"
+else:
+    # Fail fast instead of hanging when Supavisor/Postgres is unreachable.
+    connect_args["connect_timeout"] = 5
+    if "sslmode" not in DATABASE_URL and "localhost" not in DATABASE_URL and "127.0.0.1" not in DATABASE_URL:
+        connect_args["sslmode"] = "require"
 
-# No silent SQLite fallback: if Supabase is unreachable, fail loudly instead of serving an empty database.
-engine = create_engine(DATABASE_URL, echo=False, connect_args=connect_args, pool_pre_ping=True)
-print(f"Database engine initialised with driver: {engine.url.drivername} host: {engine.url.host}")
+# Supabase transaction pooler (Supavisor, port 6543) already pools connections server-side.
+# Holding a client-side QueuePool on top of it keeps idle connections open per worker and can
+# exhaust the pooler, so open a fresh connection per checkout and close it on release.
+# (pool_pre_ping is not used: with NullPool every checkout is already a brand-new connection.)
+engine = create_engine(
+    DATABASE_URL,
+    echo=False,
+    connect_args=connect_args,
+    poolclass=NullPool,
+)
+logger.warning("Database engine initialised: driver=%s host=%s port=%s pool=NullPool",
+               engine.url.drivername, engine.url.host, engine.url.port)
 
 
 def init_db():
+    """Create tables and run one-off column migrations. Call once at startup only, never per request."""
     SQLModel.metadata.create_all(engine)
 
     if engine.url.drivername.startswith("postgresql"):
@@ -43,22 +60,27 @@ def init_db():
                     conn.execute(text("ALTER TABLE job_applications ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;"))
                     conn.execute(text("ALTER TABLE job_applications ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;"))
                 except Exception as col_e:
-                    print(f"Column alter warning: {col_e}")
+                    logger.warning("Column alter warning: %s", col_e)
 
                 # Convert status columns from PostgreSQL Enum to VARCHAR for 100% dynamic status support
                 try:
                     conn.execute(text("ALTER TABLE job_applications ALTER COLUMN status TYPE VARCHAR USING status::VARCHAR;"))
                 except Exception as enum_e1:
-                    print(f"job_applications status convert warning: {enum_e1}")
+                    logger.warning("job_applications status convert warning: %s", enum_e1)
 
                 try:
                     conn.execute(text("ALTER TABLE activity_logs ALTER COLUMN status TYPE VARCHAR USING status::VARCHAR;"))
                 except Exception as enum_e2:
-                    print(f"activity_logs status convert warning: {enum_e2}")
+                    logger.warning("activity_logs status convert warning: %s", enum_e2)
         except Exception as e:
-            print(f"Migration warning: {e}")
+            logger.warning("Migration warning: %s", e)
 
 
 def get_session():
-    with Session(engine) as session:
+    """FastAPI dependency: one session per request, always closed (connection returned/closed) afterwards."""
+    session = Session(engine)
+    try:
         yield session
+    finally:
+        # close() also rolls back any uncommitted transaction and releases the connection.
+        session.close()

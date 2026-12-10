@@ -1,4 +1,5 @@
 import uuid
+import logging
 from typing import List, Optional
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
@@ -6,8 +7,9 @@ from fastapi import FastAPI, Depends, HTTPException, status, Header, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlmodel import Session, select, text
+from sqlalchemy.exc import OperationalError, InterfaceError
 
-from app.database import init_db, get_session
+from app.database import init_db, get_session, engine
 from app.models import (
     User,
     UserCreate,
@@ -24,6 +26,10 @@ from app.models import (
     naive_utc_now
 )
 from app.auth import get_password_hash, verify_password, create_access_token, decode_access_token
+
+logger = logging.getLogger("runway.api")
+
+DB_UNAVAILABLE = {"detail": "Database unavailable"}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -56,6 +62,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Any DB connection failure that escapes a route becomes a JSON 503 (with CORS headers)
+# instead of an empty, CORS-less 500 that the browser reports as "Failed to fetch".
+@app.exception_handler(OperationalError)
+@app.exception_handler(InterfaceError)
+async def db_connection_error_handler(request: Request, exc: Exception):
+    logger.error("Database connection error on %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=DB_UNAVAILABLE)
+
 # --- AUTH HELPER ---
 def get_current_user_optional(
     authorization: Optional[str] = Header(None),
@@ -70,6 +84,9 @@ def get_current_user_optional(
             return None
         user_id = uuid.UUID(payload["sub"])
         return session.get(User, user_id)
+    except (OperationalError, InterfaceError):
+        # Don't mask a DB outage as "anonymous user" (which returns an empty job list); surface it as 503.
+        raise
     except Exception:
         return None
 
@@ -77,7 +94,6 @@ def get_current_user_optional(
 
 @app.post("/api/v1/auth/register", response_model=Token, status_code=status.HTTP_201_CREATED)
 def register_user(user_in: UserCreate, session: Session = Depends(get_session)):
-    init_db()
     existing_user = session.exec(select(User).where(User.email == user_in.email.lower())).first()
     if existing_user:
         raise HTTPException(status_code=400, detail="Pilot account with this email already exists")
@@ -98,8 +114,12 @@ def register_user(user_in: UserCreate, session: Session = Depends(get_session)):
 
 @app.post("/api/v1/auth/login", response_model=Token)
 def login_user(credentials: UserLogin, session: Session = Depends(get_session)):
-    init_db()
-    user = session.exec(select(User).where(User.email == credentials.email.lower())).first()
+    try:
+        user = session.exec(select(User).where(User.email == credentials.email.lower())).first()
+    except (OperationalError, InterfaceError) as e:
+        logger.exception("Login failed: database unavailable: %s", e)
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=DB_UNAVAILABLE)
+
     if not user or not verify_password(credentials.password, user.hashed_password):
         raise HTTPException(status_code=401, detail="Invalid pilot credentials")
 
@@ -114,6 +134,19 @@ def read_root():
 @app.get("/api/v1/health")
 def health_check():
     return {"status": "ok"}
+
+@app.get("/health/db")
+def health_db():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status": "ok", "database": "reachable"}
+    except Exception as e:
+        logger.exception("DB health check failed: %s", e)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "error", "database": "unreachable", "error": type(e).__name__},
+        )
 
 # --- CRUD ENDPOINTS ---
 
@@ -214,6 +247,8 @@ def create_job(
         )
     except HTTPException:
         raise
+    except (OperationalError, InterfaceError):
+        raise
     except Exception as e:
         print(f"POST /jobs exception: {e}")
         raise HTTPException(status_code=500, detail=f"Create job failed: {str(e)}")
@@ -228,7 +263,7 @@ def update_job(
         try:
             job_uuid = uuid.UUID(job_id_str)
             job = session.get(JobApplication, job_uuid)
-        except Exception:
+        except ValueError:
             job = None
 
         if not job:
@@ -289,6 +324,8 @@ def update_job(
         )
     except HTTPException:
         raise
+    except (OperationalError, InterfaceError):
+        raise
     except Exception as e:
         print(f"PATCH /jobs exception: {e}")
         raise HTTPException(status_code=500, detail=f"Update failed: {str(e)}")
@@ -299,7 +336,7 @@ def delete_job(job_id_str: str, session: Session = Depends(get_session)):
     try:
         job_uuid = uuid.UUID(job_id_str)
         job = session.get(JobApplication, job_uuid)
-    except Exception:
+    except ValueError:
         pass
 
     if not job:
